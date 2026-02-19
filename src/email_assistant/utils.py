@@ -1,15 +1,25 @@
 from typing import List, Any
+import os
 import json
 import html2text
-from langchain_openai import ChatOpenAI, AzureChatOpenAI
+# from langchain_openai import ChatOpenAI, AzureChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrock
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from dotenv import load_dotenv
+load_dotenv()
+
 
 # NOTE: Configure the LLM that you want to use
-llm = ChatOpenAI(model="gpt-4.1")
+# llm = ChatOpenAI(model=os.getenv("LLM_MODEL"))
 # llm = ChatAnthropic(model="claude-3-7-sonnet-20250219") 
 # llm = ChatBedrock(model_id="us.anthropic.claude-3-7-sonnet-20250219-v1:0")
 # llm = AzureChatOpenAI(azure_deployment="gpt-4o", api_version="2025-04-01-preview")
+llm = ChatGoogleGenerativeAI(
+    model=os.getenv("LLM_MODEL"),
+    google_api_key=os.getenv("GEMINI_API_KEY")
+)
 
 
 def format_email_markdown(subject, author, to, email_thread, email_id=None):
@@ -168,11 +178,11 @@ def parse_gmail(email_input: dict) -> tuple[str, str, str, str, str]:
 
     # Gmail schema
     return (
-        email_input["from"],
-        email_input["to"],
-        email_input["subject"],
-        email_input["body"],
-        email_input["id"],
+    email_input.get("from_email", email_input.get("from")),
+    email_input.get("to_email", email_input.get("to")),
+    email_input["subject"],
+    email_input.get("page_content", email_input.get("body")),
+    email_input["id"],
     )
     
 def extract_message_content(message) -> str:

@@ -10,6 +10,8 @@ from email_assistant.tools.gmail.gmail_tools import mark_as_read
 from email_assistant.prompts import triage_system_prompt, triage_user_prompt, agent_system_prompt_hitl_memory, default_triage_instructions, default_background, default_response_preferences, default_cal_preferences, MEMORY_UPDATE_INSTRUCTIONS, MEMORY_UPDATE_INSTRUCTIONS_REINFORCEMENT
 from email_assistant.schemas import State, RouterSchema, StateInput, UserPreferences
 from email_assistant.utils import llm, parse_gmail, format_for_display, format_gmail_markdown
+from email_assistant.db import get_connection
+
 from dotenv import load_dotenv
 
 load_dotenv(".env")
@@ -35,6 +37,25 @@ def get_memory(store, namespace, default_content=None):
     Returns:
         str: The content of the memory profile, either from existing memory or the default
     """
+
+        # ---------- NEW: Check SQLite first ----------
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    namespace_str = ":".join(namespace)
+
+    cursor.execute(
+        "SELECT value FROM memory WHERE namespace=? AND key=?",
+        (namespace_str, "user_preferences")
+    )
+    row = cursor.fetchone()
+
+    if row:
+        store.put(namespace, "user_preferences", row[0])   # 🔥 SYNC LANGGRAPH MEMORY
+        conn.close()
+        return row[0]
+    # ---------------------------------------------
+
     # Search for existing memory with namespace and key
     user_preferences = store.get(namespace, "user_preferences")
     
@@ -52,25 +73,58 @@ def get_memory(store, namespace, default_content=None):
     return user_preferences 
 
 def update_memory(store, namespace, messages):
-    """Update memory profile in the store.
-    
-    Args:
-        store: LangGraph BaseStore instance to update memory
-        namespace: Tuple defining the memory namespace, e.g. ("email_assistant", "triage_preferences")
-        messages: List of messages to update the memory with
-    """
 
-    # Get the existing memory
-    user_preferences = store.get(namespace, "user_preferences")
-    # Update the memory
+    # ---------------- SAFE DEFAULT ----------------
+    if "triage_preferences" in namespace:
+        default_content = default_triage_instructions
+    elif "cal_preferences" in namespace:
+        default_content = default_cal_preferences
+    else:
+        default_content = default_response_preferences
+
+    # SAFE FETCH from LangGraph store
+    current_profile = get_memory(store, namespace, default_content)
+
+    # ---------------------------------------------
+
     memory_llm = llm.with_structured_output(UserPreferences)
+
     result = memory_llm.invoke(
         [
-            {"role": "system", "content": MEMORY_UPDATE_INSTRUCTIONS.format(current_profile=user_preferences.value, namespace=namespace)},
+            {
+                "role": "system",
+                "content": MEMORY_UPDATE_INSTRUCTIONS.format(
+                    current_profile=current_profile,
+                    namespace=namespace
+                )
+            }
         ] + messages
     )
-    # Save the updated memory to the store
+
+    # Save to LangGraph memory
     store.put(namespace, "user_preferences", result.user_preferences)
+
+    # ----------- SAVE INTO SQLITE ---------------
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    namespace_str = ":".join(namespace)
+
+    cursor.execute(
+        """
+        INSERT INTO memory(namespace, key, value)
+        VALUES (?, ?, ?)
+        ON CONFLICT(namespace, key)
+        DO UPDATE SET value=excluded.value
+        """,
+        (namespace_str, "user_preferences", result.user_preferences)
+    )
+
+    conn.commit()
+    conn.close()
+# ----------------------------------------
+
+
 
 # Nodes 
 def triage_router(state: State, store: BaseStore) -> Command[Literal["triage_interrupt_handler", "response_agent", "__end__"]]:
@@ -172,8 +226,8 @@ def triage_interrupt_handler(state: State, store: BaseStore) -> Command[Literal[
         "config": {
             "allow_ignore": True,  
             "allow_respond": True,
-            "allow_edit": False, 
-            "allow_accept": False,  
+            "allow_edit": True, 
+            "allow_accept": True,  
         },
         # Email to show in Agent Inbox
         "description": email_markdown,
@@ -208,6 +262,9 @@ def triage_interrupt_handler(state: State, store: BaseStore) -> Command[Literal[
         goto = END
 
     # Catch all other responses
+    elif response["type"] == "accept":
+        goto = END
+
     else:
         raise ValueError(f"Invalid response: {response}")
 
@@ -329,7 +386,14 @@ def interrupt_handler(state: State, store: BaseStore) -> Command[Literal["llm_ca
             initial_tool_call = tool_call["args"]
             
             # Get edited args from Agent Inbox
-            edited_args = response["args"]["args"]
+            # edited_args = response["args"]["args"]
+            if isinstance(response["args"], dict) and "args" in response["args"]:
+                edited_args = response["args"]["args"]
+            else:
+                edited_args = response["args"]
+
+            edited_args = {**tool_call["args"], **edited_args}
+
 
             # Update the AI message's tool call with edited content (reference to the message in the state)
             ai_message = state["messages"][-1] # Get the most recent message from the state
